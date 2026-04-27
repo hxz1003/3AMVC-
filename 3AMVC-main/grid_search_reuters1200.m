@@ -1,12 +1,13 @@
-%% GRID_SEARCH_REUTERS1200 对 Quality-Aware Weighted Anchor Fusion 执行网格搜索
+%% GRID_SEARCH_REUTERS1200 对 BIC-LR-HBNC + 3.Y 联合加权融合执行网格搜索
 % 功能简介：
-% 默认对 dataset/Reuters-1200.mat 数据集搜索 beta、lambda 和 tauQ，并以
-% ACC 最大作为最优参数组合选择标准。脚本支持直接改为其他 .mat 数据集，
-% 并自动解析常见标签变量名（如 Y、y、label、gt），不会修改数据集内容。
+% 默认对 dataset/Reuters-1200.mat 数据集搜索 BIC-LR-HBNC 的锚点选择参数
+% 以及 beta、lambda、rho 和 tauS，并以 ACC 最大作为最优参数组合选择标准。
+% 脚本支持直接切换到其他 .mat 数据集，并自动解析常见标签变量名（如 Y、
+% y、label、gt），不会修改数据集。
 %
 % 输入参数说明：
-% 本脚本无函数输入。请直接修改“用户可配置参数”区域中的数据集名、搜索网格、
-% 随机种子和重复次数。
+% 本脚本无函数输入。请直接修改“用户可配置参数”区域中的数据集名、
+% BIC-LR-HBNC 搜索网格、融合搜索网格、随机种子和重复次数。
 %
 % 输出参数说明：
 % 运行结束后，工作区将生成：
@@ -21,10 +22,12 @@
 % Y 为 n x 1 标签向量。
 %
 % 注意事项：
-% 1. 该脚本默认启用 3.X Quality-Aware Weighted Anchor Fusion。
-% 2. 单次搜索耗时包含 Neighbor、algo_qp 和聚类评价的总耗时。
-% 3. Reuters-1200 上的质量分数量级较大，因此 tauQ 默认搜索范围取较大值。
-% 4. 每次搜索都会输出每个视图的质量分数和融合权重。
+% 1. 该脚本默认使用 BIC_LR_HBNC 替换原 HBNC，并启用
+%    3.Y Quality-and-Alignment Aware Weighted Anchor Fusion。
+% 2. BIC-LR-HBNC 的邻域结果仅在似然比检验参数变化时重新计算。
+% 3. 单次搜索耗时记录 algo_qp 和聚类评价耗时，BIC-LR-HBNC 耗时通过
+%    neighborTime 字段单独记录。
+% 4. 每次搜索都会输出每个视图的质量分数、对齐残差、联合得分和融合权重。
 %
 % See also algo_qp, aligned, Neighbor, myNMIACCwithmean
 
@@ -34,9 +37,15 @@ warning off;
 
 %% 用户可配置参数
 datasetFile = 'Reuters-1200.mat';
-betaList = [0.1, 1, 10, 100, 1000];
-lambdaList = [1e2, 1e3, 1e4, 1e5];
-tauQList = [1e3, 1e4, 1e5, 1e6];
+% 粗搜索：按数量级覆盖主要区域，避免局部小步长细化导致搜索成本过高。
+betaList = [700, 800, 900, 1000];
+lambdaList = [7000, 10000, 12000];
+rhoList = [0.60, 0.75];
+tauSList = [4, 5, 6, 7, 8];
+bicPenaltyList = [0.18, 0.2, 0.22];
+minNodeSizeList = [22, 25, 28];     
+kmeansMaxIterList = 10;
+epsilonValue = 1e-8;
 repeatNum = 1;
 baseSeed = 1;
 labelFieldCandidates = {'Y', 'y', 'gt', 'truth', 'label', 'labels'};
@@ -46,125 +55,163 @@ projectRoot = fileparts(mfilename('fullpath'));
 datasetDir = fullfile(projectRoot, 'dataset');
 addpath(genpath(projectRoot));
 
-validate_search_config(datasetFile, betaList, lambdaList, tauQList, repeatNum, baseSeed, labelFieldCandidates);
+validate_search_config(datasetFile, betaList, lambdaList, rhoList, tauSList, ...
+    bicPenaltyList, minNodeSizeList, kmeansMaxIterList, epsilonValue, repeatNum, ...
+    baseSeed, labelFieldCandidates);
 [X, Y, datasetInfo] = load_multiview_dataset(datasetDir, datasetFile, labelFieldCandidates);
 k = datasetInfo.classNum;
 viewNum = datasetInfo.viewNum;
 metricNames = {'ACC', 'NMI', 'Purity', 'Fscore', 'Precision', 'Recall', 'AR', 'Entropy'};
-totalSearchNum = numel(betaList) * numel(lambdaList) * numel(tauQList) * repeatNum;
+totalSearchNum = numel(bicPenaltyList) * numel(minNodeSizeList) * ...
+    numel(kmeansMaxIterList) * numel(betaList) * numel(lambdaList) * ...
+    numel(rhoList) * numel(tauSList) * repeatNum;
 
 fprintf('开始网格搜索：数据集=%s | 标签字段=%s | 样本数=%d | 视图数=%d | 类别数=%d\n', ...
     datasetInfo.datasetFile, datasetInfo.labelField, datasetInfo.sampleNum, ...
     datasetInfo.viewNum, datasetInfo.classNum);
-fprintf('搜索网格：beta=%s | lambda=%s | tauQ=%s | repeatNum=%d | baseSeed=%d\n', ...
-    mat2str(betaList), mat2str(lambdaList), mat2str(tauQList), repeatNum, baseSeed);
+fprintf('搜索网格：beta=%s | lambda=%s | rho=%s | tauS=%s | repeatNum=%d | baseSeed=%d\n', ...
+    mat2str(betaList), mat2str(lambdaList), mat2str(rhoList), ...
+    mat2str(tauSList), repeatNum, baseSeed);
+fprintf('BIC-LR-HBNC 网格：bicPenalty=%s | minNodeSize=%s | kmeansMaxIter=%s\n', ...
+    mat2str(bicPenaltyList), mat2str(minNodeSizeList), mat2str(kmeansMaxIterList));
 
 searchRecords(totalSearchNum, 1) = create_empty_record(metricNames, viewNum);
 bestResult = create_empty_record(metricNames, viewNum);
 bestResult.ACC = -inf;
 
+comboSummary = repmat(create_empty_combo_summary(viewNum), ...
+    numel(bicPenaltyList) * numel(minNodeSizeList) * numel(kmeansMaxIterList) * ...
+    numel(betaList) * numel(lambdaList) * numel(rhoList) * numel(tauSList), 1);
 searchIdx = 0;
 comboIdx = 0;
-comboSummary = repmat(create_empty_combo_summary(viewNum), ...
-    numel(betaList) * numel(lambdaList) * numel(tauQList), 1);
 
-for ib = 1:numel(betaList)
-    beta = betaList(ib);
-    for il = 1:numel(lambdaList)
-        lambda = lambdaList(il);
-        for itq = 1:numel(tauQList)
-            tauQ = tauQList(itq);
-            comboIdx = comboIdx + 1;
-            comboACC = nan(repeatNum, 1);
-            comboTime = nan(repeatNum, 1);
-            comboWeights = nan(repeatNum, viewNum);
+for ibic = 1:numel(bicPenaltyList)
+    bicPenalty = bicPenaltyList(ibic);
+    for imn = 1:numel(minNodeSizeList)
+        minNodeSize = minNodeSizeList(imn);
+        for ikm = 1:numel(kmeansMaxIterList)
+            kmeansMaxIter = kmeansMaxIterList(ikm);
+            neighborOptions = struct( ...
+                'computeClusterMetric', false, ...
+                'bicPenalty', bicPenalty, ...
+                'minNodeSize', minNodeSize, ...
+                'kmeansMaxIter', kmeansMaxIter);
 
-            for ir = 1:repeatNum
-                currentSeed = baseSeed + ir - 1;
-                rng(currentSeed, 'twister');
-                tic;
+            [thetaAll, qualityScores, neighborTime] = precompute_neighbor_statistics(X, Y, neighborOptions);
+            [~, targetView] = min(qualityScores);
+            baseFusionOptions = struct();
+            baseFusionOptions.mode = 'quality_alignment_weighted';
+            baseFusionOptions.qualityScores = qualityScores;
+            baseFusionOptions.epsilon = epsilonValue;
 
-                targetView = NaN;
-                iterNum = NaN;
-                obj = [];
-                neighborTime = nan(viewNum, 1);
-                qualityScores = nan(viewNum, 1);
-                metricMean = nan(1, numel(metricNames));
-                metricStd = nan(1, numel(metricNames));
-                fusionInfo = struct('mode', 'quality_weighted', 'weights', nan(viewNum, 1), ...
-                    'qualityScores', nan(viewNum, 1), 'tauQ', tauQ, 'targetView', NaN);
-                status = 'success';
-                errorMessage = '';
+            fprintf(['BIC 预计算完成：bicPenalty=%g | minNodeSize=%d | kmeansMaxIter=%d | ' ...
+                'targetView=%d | 质量分数=%s | 单视图耗时=%s\n'], ...
+                bicPenalty, minNodeSize, kmeansMaxIter, targetView, ...
+                vector_to_text(qualityScores), vector_to_text(neighborTime));
 
-                try
-                    thetaAll = cell(viewNum, 1);
-                    for iv = 1:viewNum
-                        [~, timeNeighbor, ~, object, theta] = Neighbor(X{iv}, Y);
-                        thetaAll{iv, 1} = theta;
-                        qualityScores(iv, 1) = sum(object);
-                        neighborTime(iv, 1) = timeNeighbor;
+            for ib = 1:numel(betaList)
+                beta = betaList(ib);
+                for il = 1:numel(lambdaList)
+                    lambda = lambdaList(il);
+                    for irho = 1:numel(rhoList)
+                        rho = rhoList(irho);
+                        for its = 1:numel(tauSList)
+                            tauS = tauSList(its);
+                            comboIdx = comboIdx + 1;
+                            comboACC = nan(repeatNum, 1);
+                            comboTime = nan(repeatNum, 1);
+                            comboWeights = nan(repeatNum, viewNum);
+                            comboAlignmentErrors = nan(repeatNum, viewNum);
+
+                            for ir = 1:repeatNum
+                                currentSeed = baseSeed + ir - 1;
+                                rng(currentSeed, 'twister');
+                                tic;
+
+                                iterNum = NaN;
+                                obj = [];
+                                metricMean = nan(1, numel(metricNames));
+                                metricStd = nan(1, numel(metricNames));
+                                fusionInfo = create_empty_fusion_info(viewNum, rho, tauS, epsilonValue);
+                                status = 'success';
+                                errorMessage = '';
+
+                                try
+                                    fusionOptions = baseFusionOptions;
+                                    fusionOptions.rho = rho;
+                                    fusionOptions.tauS = tauS;
+
+                                    [U, ~, ~, iterNum, obj, fusionInfo] = algo_qp(X, Y, thetaAll, ...
+                                        beta, lambda, targetView, fusionOptions);
+                                    [metricMean, metricStd] = myNMIACCwithmean(U, Y, k);
+
+                                    if isempty(obj) || any(~isfinite(obj))
+                                        error('当前参数组合产生了非法目标函数值，请检查 beta、lambda、rho 或 tauS。');
+                                    end
+                                    if any(~isfinite(metricMean))
+                                        error('当前参数组合产生了非法评价指标，请检查算法输出是否稳定。');
+                                    end
+                                catch ME
+                                    status = 'failed';
+                                    errorMessage = ME.message;
+                                end
+
+                                elapsedTime = toc;
+                                searchIdx = searchIdx + 1;
+                                searchRecords(searchIdx) = build_search_record(datasetInfo, metricNames, viewNum, ...
+                                    bicPenalty, minNodeSize, kmeansMaxIter, beta, lambda, rho, tauS, ...
+                                    epsilonValue, ir, currentSeed, targetView, iterNum, obj, ...
+                                    sum(neighborTime(isfinite(neighborTime))), elapsedTime, qualityScores, ...
+                                    fusionInfo.alignmentErrors, fusionInfo.jointScores, fusionInfo.weights, ...
+                                    metricMean, metricStd, status, errorMessage);
+
+                                comboACC(ir, 1) = metricMean(1);
+                                comboTime(ir, 1) = elapsedTime;
+                                comboWeights(ir, :) = fusionInfo.weights(:)';
+                                comboAlignmentErrors(ir, :) = fusionInfo.alignmentErrors(:)';
+
+                                if strcmp(status, 'success')
+                                    fprintf(['搜索 %3d/%3d | bicPenalty=%-5g | minNode=%-3d | kmIter=%-3d | ' ...
+                                        'beta=%-8g | lambda=%-8g | rho=%.2f | tauS=%-6g | ' ...
+                                        'repeat=%d/%d | seed=%d | ACC=%.6f | Time=%.2fs\n'], ...
+                                        searchIdx, totalSearchNum, bicPenalty, minNodeSize, kmeansMaxIter, ...
+                                        beta, lambda, rho, tauS, ...
+                                        ir, repeatNum, currentSeed, metricMean(1), elapsedTime);
+                                    fprintf('  质量分数: %s\n', vector_to_text(qualityScores));
+                                    fprintf('  对齐残差: %s\n', vector_to_text(fusionInfo.alignmentErrors));
+                                    fprintf('  联合得分: %s\n', vector_to_text(fusionInfo.jointScores));
+                                    fprintf('  视图权重: %s\n', vector_to_text(fusionInfo.weights));
+
+                                    if metricMean(1) > bestResult.ACC || ...
+                                            (abs(metricMean(1) - bestResult.ACC) <= eps && elapsedTime < bestResult.elapsedTime)
+                                        bestResult = searchRecords(searchIdx);
+                                    end
+                                else
+                                    fprintf(['搜索 %3d/%3d | bicPenalty=%-5g | minNode=%-3d | kmIter=%-3d | ' ...
+                                        'beta=%-8g | lambda=%-8g | rho=%.2f | tauS=%-6g | ' ...
+                                        'repeat=%d/%d | seed=%d | 失败 | Time=%.2fs | 错误=%s\n'], ...
+                                        searchIdx, totalSearchNum, bicPenalty, minNodeSize, kmeansMaxIter, ...
+                                        beta, lambda, rho, tauS, ...
+                                        ir, repeatNum, currentSeed, elapsedTime, errorMessage);
+                                end
+                            end
+
+                            comboSummary(comboIdx) = build_combo_summary(comboSummary(comboIdx), ...
+                                bicPenalty, minNodeSize, kmeansMaxIter, beta, lambda, rho, tauS, ...
+                                comboACC, comboTime, comboWeights, comboAlignmentErrors);
+
+                            fprintf(['组合汇总 | bicPenalty=%-5g | minNode=%-3d | kmIter=%-3d | ' ...
+                                'beta=%-8g | lambda=%-8g | rho=%.2f | tauS=%-6g | ' ...
+                                '最佳ACC=%.6f | 平均ACC=%.6f | 平均耗时=%.2fs\n'], ...
+                                bicPenalty, minNodeSize, kmeansMaxIter, beta, lambda, rho, tauS, ...
+                                comboSummary(comboIdx).bestACC, ...
+                                comboSummary(comboIdx).meanACC, comboSummary(comboIdx).meanTime);
+                            fprintf('  平均对齐残差: %s\n', comboSummary(comboIdx).meanAlignmentErrorsText);
+                            fprintf('  平均视图权重: %s\n', comboSummary(comboIdx).meanWeightsText);
+                        end
                     end
-
-                    [~, targetView] = min(qualityScores);
-                    fusionOptions = struct();
-                    fusionOptions.useQualityWeight = true;
-                    fusionOptions.qualityScores = qualityScores;
-                    fusionOptions.tauQ = tauQ;
-
-                    [U, ~, ~, iterNum, obj, fusionInfo] = algo_qp(X, Y, thetaAll, ...
-                        beta, lambda, targetView, fusionOptions);
-                    [metricMean, metricStd] = myNMIACCwithmean(U, Y, k);
-
-                    if isempty(obj) || any(~isfinite(obj))
-                        error('当前参数组合产生了非法目标函数值，请检查 beta、lambda 或 tauQ。');
-                    end
-                    if any(~isfinite(metricMean))
-                        error('当前参数组合产生了非法评价指标，请检查算法输出是否稳定。');
-                    end
-                catch ME
-                    status = 'failed';
-                    errorMessage = ME.message;
-                end
-
-                elapsedTime = toc;
-                searchIdx = searchIdx + 1;
-                searchRecords(searchIdx) = build_search_record(datasetInfo, metricNames, viewNum, ...
-                    beta, lambda, tauQ, ir, currentSeed, targetView, iterNum, obj, ...
-                    sum(neighborTime(isfinite(neighborTime))), elapsedTime, qualityScores, ...
-                    fusionInfo.weights, metricMean, metricStd, status, errorMessage);
-
-                comboACC(ir, 1) = metricMean(1);
-                comboTime(ir, 1) = elapsedTime;
-                comboWeights(ir, :) = fusionInfo.weights(:)';
-
-                if strcmp(status, 'success')
-                    fprintf(['搜索 %3d/%3d | beta=%-8g | lambda=%-8g | tauQ=%-8g | ' ...
-                        'repeat=%d/%d | seed=%d | ACC=%.6f | Time=%.2fs\n'], ...
-                        searchIdx, totalSearchNum, beta, lambda, tauQ, ir, repeatNum, ...
-                        currentSeed, metricMean(1), elapsedTime);
-                    fprintf('  质量分数: %s\n', vector_to_text(qualityScores));
-                    fprintf('  视图权重: %s\n', vector_to_text(fusionInfo.weights));
-
-                    if metricMean(1) > bestResult.ACC || ...
-                            (abs(metricMean(1) - bestResult.ACC) <= eps && elapsedTime < bestResult.elapsedTime)
-                        bestResult = searchRecords(searchIdx);
-                    end
-                else
-                    fprintf(['搜索 %3d/%3d | beta=%-8g | lambda=%-8g | tauQ=%-8g | ' ...
-                        'repeat=%d/%d | seed=%d | 失败 | Time=%.2fs | 错误=%s\n'], ...
-                        searchIdx, totalSearchNum, beta, lambda, tauQ, ir, repeatNum, ...
-                        currentSeed, elapsedTime, errorMessage);
                 end
             end
-
-            comboSummary(comboIdx) = build_combo_summary(comboSummary(comboIdx), ...
-                beta, lambda, tauQ, comboACC, comboTime, comboWeights);
-
-            fprintf(['组合汇总 | beta=%-8g | lambda=%-8g | tauQ=%-8g | ' ...
-                '最佳ACC=%.6f | 平均ACC=%.6f | 平均耗时=%.2fs\n'], ...
-                beta, lambda, tauQ, comboSummary(comboIdx).bestACC, ...
-                comboSummary(comboIdx).meanACC, comboSummary(comboIdx).meanTime);
-            fprintf('  平均视图权重: %s\n', comboSummary(comboIdx).meanWeightsText);
         end
     end
 end
@@ -173,11 +220,15 @@ searchTable = struct2table(searchRecords);
 comboTable = struct2table(comboSummary);
 
 if isfinite(bestResult.ACC)
-    fprintf(['\n最优参数组合：beta=%g | lambda=%g | tauQ=%g | ACC=%.6f | ' ...
-        'NMI=%.6f | Time=%.2fs | seed=%d\n'], ...
-        bestResult.beta, bestResult.lambda, bestResult.tauQ, bestResult.ACC, ...
-        bestResult.NMI, bestResult.elapsedTime, bestResult.seed);
+    fprintf(['\n最优参数组合：bicPenalty=%g | minNodeSize=%d | kmeansMaxIter=%d | ' ...
+        'beta=%g | lambda=%g | rho=%.2f | tauS=%g | ' ...
+        'ACC=%.6f | NMI=%.6f | Time=%.2fs | seed=%d\n'], ...
+        bestResult.bicPenalty, bestResult.minNodeSize, bestResult.kmeansMaxIter, ...
+        bestResult.beta, bestResult.lambda, bestResult.rho, bestResult.tauS, ...
+        bestResult.ACC, bestResult.NMI, bestResult.elapsedTime, bestResult.seed);
     fprintf('对应视图质量分数：%s\n', bestResult.qualityScoresText);
+    fprintf('对应对齐残差：%s\n', bestResult.alignmentErrorsText);
+    fprintf('对应联合得分：%s\n', bestResult.jointScoresText);
     fprintf('对应视图权重：%s\n', bestResult.viewWeightsText);
     fprintf(['其余指标：Purity=%.6f | Fscore=%.6f | Precision=%.6f | ' ...
         'Recall=%.6f | AR=%.6f | Entropy=%.6f\n'], ...
@@ -185,6 +236,56 @@ if isfinite(bestResult.ACC)
         bestResult.Recall, bestResult.AR, bestResult.Entropy);
 else
     warning('所有参数组合均搜索失败，请检查数据集、随机种子或搜索网格范围。');
+end
+
+
+function fusionInfo = create_empty_fusion_info(viewNum, rho, tauS, epsilonValue)
+% CREATE_EMPTY_FUSION_INFO 创建融合信息占位结构体。
+
+fusionInfo = struct();
+fusionInfo.mode = 'quality_alignment_weighted';
+fusionInfo.targetView = NaN;
+fusionInfo.qualityScores = nan(viewNum, 1);
+fusionInfo.alignmentErrors = nan(viewNum, 1);
+fusionInfo.normalizedQualityScores = nan(viewNum, 1);
+fusionInfo.normalizedAlignmentErrors = nan(viewNum, 1);
+fusionInfo.jointScores = nan(viewNum, 1);
+fusionInfo.weights = nan(viewNum, 1);
+fusionInfo.rho = rho;
+fusionInfo.tauS = tauS;
+fusionInfo.epsilon = epsilonValue;
+end
+
+
+function [thetaAll, qualityScores, neighborTime] = precompute_neighbor_statistics(X, Y, neighborOptions)
+% PRECOMPUTE_NEIGHBOR_STATISTICS 预计算指定 BIC-LR-HBNC 参数下的邻域结果。
+
+if nargin < 3 || isempty(neighborOptions)
+    neighborOptions = struct();
+end
+if ~isstruct(neighborOptions)
+    error('neighborOptions 必须是结构体。');
+end
+neighborOptions.computeClusterMetric = false;
+
+viewNum = numel(X);
+thetaAll = cell(viewNum, 1);
+qualityScores = nan(viewNum, 1);
+neighborTime = nan(viewNum, 1);
+
+for iv = 1:viewNum
+    [~, timeNeighbor, ~, object, theta] = Neighbor(X{iv}, Y, neighborOptions);
+    if isempty(object) || any(~isfinite(object(:)))
+        error('第 %d 个视图的质量分数非法，请检查 BIC-LR-HBNC 参数或输入数据。', iv);
+    end
+    thetaAll{iv, 1} = theta;
+    qualityScores(iv, 1) = sum(object);
+    neighborTime(iv, 1) = timeNeighbor;
+end
+
+if any(~isfinite(qualityScores))
+    error('BIC-LR-HBNC 预计算产生了 NaN 或 Inf 质量分数，请检查参数范围。');
+end
 end
 
 
@@ -223,7 +324,9 @@ datasetInfo.classNum = numel(unique(Y));
 end
 
 
-function validate_search_config(datasetFile, betaList, lambdaList, tauQList, repeatNum, baseSeed, labelFieldCandidates)
+function validate_search_config(datasetFile, betaList, lambdaList, rhoList, tauSList, ...
+    bicPenaltyList, minNodeSizeList, kmeansMaxIterList, epsilonValue, repeatNum, ...
+    baseSeed, labelFieldCandidates)
 % VALIDATE_SEARCH_CONFIG 校验网格搜索配置参数。
 
 if ~(ischar(datasetFile) || (isstring(datasetFile) && isscalar(datasetFile)))
@@ -235,8 +338,27 @@ end
 if isempty(lambdaList) || ~isnumeric(lambdaList) || any(~isfinite(lambdaList)) || any(lambdaList <= 0)
     error('lambdaList 必须是非空正数向量。');
 end
-if isempty(tauQList) || ~isnumeric(tauQList) || any(~isfinite(tauQList)) || any(tauQList <= 0)
-    error('tauQList 必须是非空正数向量。');
+if isempty(rhoList) || ~isnumeric(rhoList) || any(~isfinite(rhoList)) || any(rhoList < 0) || any(rhoList > 1)
+    error('rhoList 必须是位于 [0, 1] 的非空数值向量。');
+end
+if isempty(tauSList) || ~isnumeric(tauSList) || any(~isfinite(tauSList)) || any(tauSList <= 0)
+    error('tauSList 必须是非空正数向量。');
+end
+if isempty(bicPenaltyList) || ~isnumeric(bicPenaltyList) || any(~isfinite(bicPenaltyList)) || any(bicPenaltyList <= 0)
+    error('bicPenaltyList 必须是非空正数向量。');
+end
+if isempty(minNodeSizeList) || ~isnumeric(minNodeSizeList) || ...
+        any(~isfinite(minNodeSizeList)) || any(minNodeSizeList < 2) || ...
+        any(minNodeSizeList ~= floor(minNodeSizeList))
+    error('minNodeSizeList 必须是大于等于 2 的非空整数向量。');
+end
+if isempty(kmeansMaxIterList) || ~isnumeric(kmeansMaxIterList) || ...
+        any(~isfinite(kmeansMaxIterList)) || any(kmeansMaxIterList < 1) || ...
+        any(kmeansMaxIterList ~= floor(kmeansMaxIterList))
+    error('kmeansMaxIterList 必须是正整数向量。');
+end
+if ~isscalar(epsilonValue) || ~isnumeric(epsilonValue) || ~isfinite(epsilonValue) || epsilonValue <= 0
+    error('epsilonValue 必须是有限正数。');
 end
 if ~isscalar(repeatNum) || repeatNum < 1 || repeatNum ~= floor(repeatNum)
     error('repeatNum 必须是大于等于 1 的整数。');
@@ -330,9 +452,14 @@ record = struct( ...
     'sampleNum', NaN, ...
     'viewNum', viewNum, ...
     'classNum', NaN, ...
+    'bicPenalty', NaN, ...
+    'minNodeSize', NaN, ...
+    'kmeansMaxIter', NaN, ...
     'beta', NaN, ...
     'lambda', NaN, ...
-    'tauQ', NaN, ...
+    'rho', NaN, ...
+    'tauS', NaN, ...
+    'epsilonValue', NaN, ...
     'repeatId', NaN, ...
     'seed', NaN, ...
     'targetView', NaN, ...
@@ -344,6 +471,10 @@ record = struct( ...
     'errorMessage', '', ...
     'qualityScores', nan(1, viewNum), ...
     'qualityScoresText', '', ...
+    'alignmentErrors', nan(1, viewNum), ...
+    'alignmentErrorsText', '', ...
+    'jointScores', nan(1, viewNum), ...
+    'jointScoresText', '', ...
     'viewWeights', nan(1, viewNum), ...
     'viewWeightsText', '');
 
@@ -353,13 +484,16 @@ for i = 1:numel(metricNames)
 end
 for iv = 1:viewNum
     record.(sprintf('quality_v%d', iv)) = NaN;
+    record.(sprintf('align_v%d', iv)) = NaN;
+    record.(sprintf('score_v%d', iv)) = NaN;
     record.(sprintf('weight_v%d', iv)) = NaN;
 end
 end
 
 
-function record = build_search_record(datasetInfo, metricNames, viewNum, beta, lambda, tauQ, ...
-    repeatId, seed, targetView, iterNum, obj, neighborTime, elapsedTime, qualityScores, ...
+function record = build_search_record(datasetInfo, metricNames, viewNum, bicPenalty, minNodeSize, ...
+    kmeansMaxIter, beta, lambda, rho, tauS, epsilonValue, repeatId, seed, targetView, ...
+    iterNum, obj, neighborTime, elapsedTime, qualityScores, alignmentErrors, jointScores, ...
     viewWeights, metricMean, metricStd, status, errorMessage)
 % BUILD_SEARCH_RECORD 组织单次搜索结果。
 
@@ -368,9 +502,14 @@ record.datasetFile = datasetInfo.datasetFile;
 record.labelField = datasetInfo.labelField;
 record.sampleNum = datasetInfo.sampleNum;
 record.classNum = datasetInfo.classNum;
+record.bicPenalty = bicPenalty;
+record.minNodeSize = minNodeSize;
+record.kmeansMaxIter = kmeansMaxIter;
 record.beta = beta;
 record.lambda = lambda;
-record.tauQ = tauQ;
+record.rho = rho;
+record.tauS = tauS;
+record.epsilonValue = epsilonValue;
 record.repeatId = repeatId;
 record.seed = seed;
 record.targetView = targetView;
@@ -386,6 +525,10 @@ record.status = status;
 record.errorMessage = errorMessage;
 record.qualityScores = qualityScores(:)';
 record.qualityScoresText = vector_to_text(qualityScores);
+record.alignmentErrors = alignmentErrors(:)';
+record.alignmentErrorsText = vector_to_text(alignmentErrors);
+record.jointScores = jointScores(:)';
+record.jointScoresText = vector_to_text(jointScores);
 record.viewWeights = viewWeights(:)';
 record.viewWeightsText = vector_to_text(viewWeights);
 
@@ -395,6 +538,8 @@ for i = 1:numel(metricNames)
 end
 for iv = 1:viewNum
     record.(sprintf('quality_v%d', iv)) = qualityScores(iv);
+    record.(sprintf('align_v%d', iv)) = alignmentErrors(iv);
+    record.(sprintf('score_v%d', iv)) = jointScores(iv);
     record.(sprintf('weight_v%d', iv)) = viewWeights(iv);
 end
 end
@@ -404,41 +549,57 @@ function combo = create_empty_combo_summary(viewNum)
 % CREATE_EMPTY_COMBO_SUMMARY 创建参数组合汇总模板。
 
 combo = struct( ...
+    'bicPenalty', NaN, ...
+    'minNodeSize', NaN, ...
+    'kmeansMaxIter', NaN, ...
     'beta', NaN, ...
     'lambda', NaN, ...
-    'tauQ', NaN, ...
+    'rho', NaN, ...
+    'tauS', NaN, ...
     'bestACC', NaN, ...
     'meanACC', NaN, ...
     'stdACC', NaN, ...
     'bestTime', NaN, ...
     'meanTime', NaN, ...
+    'meanAlignmentErrors', nan(1, viewNum), ...
+    'meanAlignmentErrorsText', '', ...
     'meanWeights', nan(1, viewNum), ...
     'meanWeightsText', '');
 
 for iv = 1:viewNum
+    combo.(sprintf('mean_align_v%d', iv)) = NaN;
     combo.(sprintf('mean_weight_v%d', iv)) = NaN;
 end
 end
 
 
-function combo = build_combo_summary(combo, beta, lambda, tauQ, comboACC, comboTime, comboWeights)
+function combo = build_combo_summary(combo, bicPenalty, minNodeSize, kmeansMaxIter, ...
+    beta, lambda, rho, tauS, comboACC, comboTime, comboWeights, comboAlignmentErrors)
 % BUILD_COMBO_SUMMARY 组织参数组合汇总结果。
 
 [bestACC, meanACC, stdACC] = compute_valid_statistics(comboACC, 'max');
 [bestTime, meanTime] = compute_time_statistics(comboTime);
 meanWeights = compute_mean_vector(comboWeights);
+meanAlignmentErrors = compute_mean_vector(comboAlignmentErrors);
 
 combo.beta = beta;
+combo.bicPenalty = bicPenalty;
+combo.minNodeSize = minNodeSize;
+combo.kmeansMaxIter = kmeansMaxIter;
 combo.lambda = lambda;
-combo.tauQ = tauQ;
+combo.rho = rho;
+combo.tauS = tauS;
 combo.bestACC = bestACC;
 combo.meanACC = meanACC;
 combo.stdACC = stdACC;
 combo.bestTime = bestTime;
 combo.meanTime = meanTime;
+combo.meanAlignmentErrors = meanAlignmentErrors;
+combo.meanAlignmentErrorsText = vector_to_text(meanAlignmentErrors);
 combo.meanWeights = meanWeights;
 combo.meanWeightsText = vector_to_text(meanWeights);
 for iv = 1:numel(meanWeights)
+    combo.(sprintf('mean_align_v%d', iv)) = meanAlignmentErrors(iv);
     combo.(sprintf('mean_weight_v%d', iv)) = meanWeights(iv);
 end
 end

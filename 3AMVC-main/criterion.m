@@ -1,13 +1,27 @@
 function label = criterion(distance)
 
-n = length(distance(distance~=0));
-label = zeros(n,1);
-[S,I]=sort(distance(distance~=0));
-
-for k=1:n
-    Cri(k)=(1/k*sum(S(1:k)))/(k*(n-k)/n/n*(1/k*sum(S(1:k))-1/(n-k)*sum(S((k+1):n))).^2);
-%     Cri(k)=(1/k*sum(S(1:k))).^2/(1/(n-k)*sum(S((k+1):n)));
+nonzeroDistance = distance(distance ~= 0);
+n = numel(nonzeroDistance);
+if n == 0
+    label = false(size(distance));
+    return;
 end
-[threshold,location]=min(Cri);
+
+S = sort(nonzeroDistance);
+prefixSum = cumsum(S);
+totalSum = prefixSum(end);
+k = (1:n)';
+prefixMean = prefixSum ./ k;
+remainCount = n - k;
+suffixMean = inf(n, 1);
+validRemain = remainCount > 0;
+suffixMean(validRemain) = (totalSum - prefixSum(validRemain)) ./ remainCount(validRemain);
+
+denominator = k .* remainCount / (n * n) .* (prefixMean - suffixMean).^2;
+Cri = inf(n, 1);
+validCri = validRemain & (denominator > 0) & isfinite(denominator);
+Cri(validCri) = prefixMean(validCri) ./ denominator(validCri);
+
+[~, location] = min(Cri);
 num_location = S(location);
-label = distance<=num_location;
+label = distance <= num_location;

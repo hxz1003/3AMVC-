@@ -11,7 +11,8 @@ function [UU, A, Z, iter, obj, fusionInfo] = algo_qp(X, Y, theta, beta, lambda, 
 %   beta         : 标量，锚图正则项系数。
 %   lambda       : 标量，对齐阶段的权衡参数。
 %   target_view  : 标量，基准视图索引。
-%   fusionOptions: 结构体，可选，透传给 aligned。
+%   fusionOptions: 结构体，可选，透传给 aligned，用于控制 uniform、
+%                  quality_weighted 或 quality_alignment_weighted 融合模式。
 %
 % 输出参数说明：
 %   UU         : n x m_b 左奇异向量矩阵。
@@ -19,7 +20,7 @@ function [UU, A, Z, iter, obj, fusionInfo] = algo_qp(X, Y, theta, beta, lambda, 
 %   Z          : m_b x n 融合后锚图。
 %   iter       : 实际迭代次数。
 %   obj        : 目标函数值序列。
-%   fusionInfo : 结构体，包含融合模式、质量分数和视图权重。
+%   fusionInfo : 结构体，包含融合模式、质量分数、对齐残差、联合得分和视图权重。
 %
 % 维度说明：
 %   若第 i 个视图锚点数为 m_i，则 A{i} 为 d_i x m_i，Zi{i} 为 m_i x n。
@@ -38,16 +39,14 @@ validate_algo_inputs(X, Y, theta, beta, lambda, target_view);
 
 maxIter = 50;
 numview = length(X);
-numsample = size(Y, 1);
-M = cell(numview, 1);
 Zi = cell(numview, 1);
 A = cell(numview, 1);
+XNormalized = cell(numview, 1);
 
 for i = 1:numview
     A{i} = theta{i}';
-    X{i} = mapstd(double(X{i})', 0, 1);
-    M{i} = A{i}' * X{i};
-    Zi{i} = project_anchor_graph(M{i}, size(theta{i}, 1), numsample);
+    XNormalized{i} = mapstd(double(X{i})', 0, 1);
+    Zi{i} = project_anchor_graph(A{i}' * XNormalized{i});
 end
 
 flag = true;
@@ -59,23 +58,22 @@ while flag
 
     parfor ia = 1:numview
         if size(A{ia}, 1) < size(A{ia}, 2)
-            A{ia} = X{ia} * Zi{ia}' * pinv(Zi{ia} * Zi{ia}');
+            A{ia} = XNormalized{ia} * Zi{ia}' * pinv(Zi{ia} * Zi{ia}');
         else
-            C = X{ia} * Zi{ia}';
+            C = XNormalized{ia} * Zi{ia}';
             [U, ~, V] = svd(C, 'econ');
             A{ia} = U * V';
         end
     end
 
-    for a = 1:numview
-        M{a} = (A{a}' * X{a}) / (1 + beta);
-        Zi{a} = project_anchor_graph(M{a}, size(theta{a}, 1), numsample);
+    parfor a = 1:numview
+        Zi{a} = project_anchor_graph((A{a}' * XNormalized{a}) / (1 + beta));
     end
 
     term1 = 0;
     term2 = 0;
     for iv = 1:numview
-        term1 = term1 + norm(X{iv} - A{iv} * Zi{iv}, 'fro')^2;
+        term1 = term1 + norm(XNormalized{iv} - A{iv} * Zi{iv}, 'fro')^2;
         term2 = term2 + norm(Zi{iv}, 'fro')^2;
     end
     obj(iter) = term1 + beta * term2;
@@ -127,14 +125,23 @@ end
 end
 
 
-function Z = project_anchor_graph(M, anchorNum, sampleNum)
-% PROJECT_ANCHOR_GRAPH 将每个样本投影到概率单纯形上。
+function Z = project_anchor_graph(M)
+% PROJECT_ANCHOR_GRAPH 将所有样本一次性投影到概率单纯形上。
 
-Z = zeros(anchorNum, sampleNum);
-for ii = 1:sampleNum
-    idx = 1:anchorNum;
-    Z(idx, ii) = EProjSimplex_new(M(idx, ii));
+[anchorNum, sampleNum] = size(M);
+if anchorNum == 1
+    Z = ones(1, sampleNum);
+    return;
 end
+
+sortedM = sort(M, 1, 'descend');
+cssv = cumsum(sortedM, 1) - 1;
+indexVector = (1:anchorNum)';
+conditionMask = sortedM - cssv ./ indexVector > 0;
+rho = sum(conditionMask, 1);
+rho = max(rho, 1);
+theta = cssv(sub2ind([anchorNum, sampleNum], rho, 1:sampleNum)) ./ rho;
+Z = max(M - theta, 0);
 end
 
 

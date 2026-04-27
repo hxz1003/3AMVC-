@@ -1,6 +1,5 @@
 function [label,theta,num_class,class] = Pro_Out(X0,label_pre)
 flag = 1;
-n = size(X0,1);
 label = label_pre;
 class = max(unique(label));
 
@@ -8,24 +7,21 @@ class = max(unique(label));
 % Process Outliers
 while flag
     class = max(unique(label));
-    clear num_class;
-    for i=1:class
-        num_class(i,:) = sum(label==i);
-    end
-    clear theta;
+    num_class = accumarray(label, 1, [class, 1]);
+    theta = zeros(class, size(X0, 2));
     for i=1:class
         theta(i,:) = mean(X0(label==i,:),1);
     end
     [number_min,class_min_number] = min(num_class);
-    clear theta_distance;
-    for i = 1 : class
-        theta_distance(i,1) =  norm(theta(class_min_number,:)-theta(i,:));
-    end
+    theta_distance = sqrt(sum((theta - theta(class_min_number,:)).^2, 2));
     if class > 1
-        if number_min >= 2 && min(theta_distance(theta_distance~=0))/mean(theta_distance(theta_distance~=0))>=0.8
+        nonzeroDistance = theta_distance(theta_distance ~= 0);
+        if number_min >= 2 && min(nonzeroDistance)/mean(nonzeroDistance)>=0.8
             flag = 0;
         else
-            class_ori = find(theta_distance==min(theta_distance(theta_distance~=0)));
+            [~, class_ori] = min(nonzeroDistance);
+            distanceIndex = find(theta_distance ~= 0);
+            class_ori = distanceIndex(class_ori);
             if class_ori < class_min_number
                 label(label==class_min_number) = class_ori;
                 for i = class_min_number+1 : class
@@ -37,7 +33,8 @@ while flag
                     label(label==i) = i-1;
                 end
             end
-            clear theta;
+            class = max(unique(label));
+            theta = zeros(class, size(X0, 2));
             for i=1:class
                 theta(i,:) = mean(X0(label==i,:),1);
             end
